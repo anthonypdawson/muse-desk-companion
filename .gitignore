@@ -1,0 +1,25 @@
+# Secrets and credential material: never commit any of this.
+*.key
+*.crt
+*.pem
+sdk_token
+pairing.json
+identity.json
+error_report.json
+state/
+tls/
+
+# Your real deployment values: keep only the .example versions in git.
+chat_id.txt
+briefing.txt
+
+# Your character's face: supplied locally, see assets/README.md.
+assets/idle.mp4
+assets/poster.webp
+
+# Runtime and build noise.
+__pycache__/
+*.pyc
+venv/
+.env
+app.tar.gz

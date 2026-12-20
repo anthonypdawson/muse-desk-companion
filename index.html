@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Desk Companion</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #0b0b10; color: #fff;
+    font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
+    overflow: hidden;
+  }
+  #faceWrap { position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 1; background: transparent; }
+  #face {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    /* Pure cover, no scale/backdrop. object-position 50% 30% biases
+       the crop window up: source ~14.3% -> ~66.7% in landscape. */
+    object-position: 50% 30%;
+  }
+  #status {
+    position: fixed; top: 10px; left: 14px; z-index: 5;
+    font-size: 12px; color: rgba(255,255,255,0.55);
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+  }
+  #buildStamp { color: rgba(255,255,255,0.35); }
+  #sub {
+    position: fixed; left: 50%; bottom: 128px; z-index: 5;
+    -webkit-transform: translateX(-50%); transform: translateX(-50%);
+    max-width: 86%; min-width: 40%;
+    background: rgba(8,8,14,0.58);
+    border-radius: 14px; padding: 12px 18px;
+    font-size: 22px; line-height: 1.35; text-align: center;
+    display: none;
+    opacity: 1;
+    -webkit-transition: opacity 0.6s ease; transition: opacity 0.6s ease;
+  }
+  #sub.faded { opacity: 0; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 74px; z-index: 5;
+    text-align: center; font-size: 12px; color: rgba(255,255,255,0.45);
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+  }
+  #bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 6;
+    display: -webkit-flex; display: flex;
+    padding: 10px 10px 10px 10px;
+    padding-bottom: 10px;
+    padding-bottom: max(10px, calc(env(safe-area-inset-bottom, 0px) - 8px));
+    background: rgba(8,8,14,0.72);
+  }
+  #msg {
+    -webkit-flex: 1; flex: 1;
+    font-size: 17px; padding: 11px 12px;
+    border: none; border-radius: 10px;
+    background: rgba(255,255,255,0.12); color: #fff;
+    outline: none; margin-right: 8px;
+  }
+  #msg::-webkit-input-placeholder { color: rgba(255,255,255,0.4); }
+  button {
+    font-size: 16px; padding: 11px 16px;
+    border: none; border-radius: 10px;
+    background: #7b4ba8; color: #fff;
+    margin-left: 8px; cursor: pointer;
+  }
+  button:disabled { opacity: 0.45; }
+  #muteBtn { background: rgba(255,255,255,0.16); margin-left: 0; white-space: nowrap; }
+  #fsBtn {
+    position: fixed; top: 10px; right: 12px; z-index: 7;
+    font-size: 13px; padding: 7px 11px; margin: 0;
+    background: rgba(255,255,255,0.14); color: rgba(255,255,255,0.85);
+  }
+  #talkBtn {
+    background: #7b4ba8; white-space: nowrap;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; touch-action: none;
+  }
+  #talkBtn.listening { background: #c0392b; }
+</style>
+</head>
+<body>
+<div id="faceWrap">
+  <video id="face" autoplay muted loop playsinline webkit-playsinline poster="/assets/poster.webp">
+    <source src="/assets/idle.mp4" type="video/mp4">
+  </video>
+</div>
+<div id="status"><span id="statusText">connecting…</span> <span id="buildStamp">1.0</span></div>
+<button id="fsBtn" type="button">Full screen</button>
+<div id="sub"></div>
+<div id="hint">Tip: hold the talk button to speak to your companion, or tap the microphone key on the keyboard to dictate.</div>
+<div id="bar">
+  <button id="muteBtn" type="button">Sound: On</button>
+  <input id="msg" type="text" placeholder="Say something…" autocomplete="off">
+  <button id="sendBtn" type="button">Send</button>
+  <button id="talkBtn" type="button">Hold to talk</button>
+</div>
+<audio id="tts" preload="auto"></audio>
+
+<script>
+var muted = false;
+var spokenIds = {};
+var currentText = '';
+// A fresh id per page load. The server tags every reply event with the
+// page session that started the turn; this page only ever SPEAKS replies
+// carrying its own id. Anything else (a turn started by a previous page
+// load, replayed into this stream) is shown as a silent subtitle.
+var PAGE_SESSION = 'ps-' + Date.now().toString(36) + '-' +
+  Math.random().toString(36).slice(2, 9);
+var statusEl = document.getElementById('status');
+var statusTextEl = document.getElementById('statusText');
+var subEl = document.getElementById('sub');
+var msgEl = document.getElementById('msg');
+var sendBtn = document.getElementById('sendBtn');
+var muteBtn = document.getElementById('muteBtn');
+var talkBtn = document.getElementById('talkBtn');
+var fsBtn = document.getElementById('fsBtn');
+var ttsEl = document.getElementById('tts');
+var SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+
+function setStatus(text) { statusTextEl.textContent = text; }
+
+var subTimer = null;
+var lastSubText = '';
+var SUB_FADE_MS = 9000;
+
+function clearSubTimer() {
+  if (subTimer) { clearTimeout(subTimer); subTimer = null; }
+}
+function restartSubTimer() {
+  clearSubTimer();
+  subTimer = setTimeout(function () { subEl.classList.add('faded'); }, SUB_FADE_MS);
+}
+function showSub(text, finished) {
+  currentText = text;
+  if (!text) {
+    subEl.style.display = 'none';
+    subEl.textContent = '';
+    lastSubText = '';
+    clearSubTimer();
+    return;
+  }
+  lastSubText = text;
+  subEl.style.display = 'block';
+  subEl.textContent = text;
+  subEl.classList.remove('faded');
+  // Streaming updates keep the words on screen; the fade clock starts
+  // when the reply is finished, and every new reply resets it.
+  if (finished) restartSubTimer(); else clearSubTimer();
+}
+function reshowSub() {
+  if (!lastSubText) return;
+  subEl.classList.remove('faded');
+  restartSubTimer();
+}
+
+/* ---- voice out: the assistant's TTS via /tts, speechSynthesis as fallback ---- */
+
+function pickVoice() {
+  if (!('speechSynthesis' in window)) return null;
+  var voices = window.speechSynthesis.getVoices();
+  var i, v;
+  for (i = 0; i < voices.length; i++) { v = voices[i]; if (v.name.indexOf('Samantha') >= 0) return v; }
+  for (i = 0; i < voices.length; i++) {
+    v = voices[i];
+    if (v.lang && v.lang.replace('_', '-').indexOf('en-US') === 0) return v;
+  }
+  for (i = 0; i < voices.length; i++) {
+    v = voices[i];
+    if (v.lang && v.lang.indexOf('en') === 0) return v;
+  }
+  return null;
+}
+if ('speechSynthesis' in window && window.speechSynthesis.onvoiceschanged !== undefined) {
+  window.speechSynthesis.onvoiceschanged = function () { pickVoice(); };
+}
+
+function chunkText(text) {
+  var parts = text.match(/[^.!?]+[.!?]*["']?\s*/g) || [text];
+  var chunks = [], cur = '', i, joined;
+  for (i = 0; i < parts.length; i++) {
+    joined = cur + parts[i];
+    if (joined.length > 180 && cur) { chunks.push(cur); cur = parts[i]; }
+    else { cur = joined; }
+  }
+  if (cur.replace(/\s+/g, '')) chunks.push(cur);
+  return chunks;
+}
+
+function speakText(text) {
+  if (muted || !text || !('speechSynthesis' in window)) return;
+  var synth = window.speechSynthesis;
+  synth.cancel();
+  var chunks = chunkText(text);
+  for (var i = 0; i < chunks.length; i++) {
+    var u = new SpeechSynthesisUtterance(chunks[i]);
+    var v = pickVoice();
+    if (v) u.voice = v;
+    u.pitch = 1.5;
+    u.rate = 1.0;
+    synth.speak(u);
+  }
+}
+
+var pendingTTS = null;
+var speakGen = 0;
+var ttsActive = false;
+
+/* Every speak/skip decision is logged to the console AND beaconed to the
+ * server's /log, so a voice complaint can be traced in the journal. */
+function logDecision(action, info) {
+  var entry = { action: action, info: info || {}, ps: PAGE_SESSION };
+  try { console.log('[companion] ' + JSON.stringify(entry)); } catch (e) {}
+  try {
+    fetch('/log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+      keepalive: true
+    }).catch(function () {});
+  } catch (e) {}
+}
+
+/* The one gate every spoken path must pass -- the /tts MP3 path and the
+ * speechSynthesis fallback alike, no exceptions. A reply may be spoken
+ * only when it is the finished answer to a turn THIS page load started,
+ * the server did not mark it replayed, and it has not been spoken yet.
+ * Returns null to allow speech, else the skip reason. */
+function speakSkipReason(ev) {
+  if (!ev.done) return 'not-done';
+  if (!ev.text) return 'no-text';
+  if (ev.replayed) return 'replayed';
+  if (ev.page_session !== PAGE_SESSION) return 'foreign-session';
+  if (!ev.message_id) return 'no-message-id';
+  if (spokenIds[ev.message_id]) return 'already-spoken';
+  if (muted) return 'muted';
+  return null;
+}
+
+function playTTS(messageId, text) {
+  spokenIds[messageId] = true;
+  var job = { messageId: messageId, text: text, gen: ++speakGen };
+  attemptTTS(job, false);
+}
+
+function attemptTTS(job, isRetry) {
+  ttsActive = true;
+  try { ttsEl.pause(); } catch (e) {}
+  // Clear BEFORE touching src: a handler left over from a previous reply
+  // must never fire for this one. (Round 2's handler survived its reply,
+  // and the src change in unlockAudio could trip it into reading the
+  // PREVIOUS reply in the iOS voice at the next send.)
+  ttsEl.onerror = null;
+  ttsEl.setAttribute('data-mid', job.messageId);
+  ttsEl.onerror = function () {
+    ttsEl.onerror = null;
+    if (job.gen !== speakGen || ttsEl.getAttribute('data-mid') !== job.messageId) {
+      logDecision('ignore-stale-error', { message_id: job.messageId });
+      return;
+    }
+    ttsActive = false;
+    // A genuine /tts failure (HTTP error, undecodable audio) for a reply
+    // the gate approved: only this may fall back to speechSynthesis.
+    logDecision('fallback-synth', { message_id: job.messageId, why: 'media-error' });
+    if (!muted) speakText(job.text);
+  };
+  ttsEl.src = '/tts/' + encodeURIComponent(job.messageId);
+  var p = ttsEl.play();
+  if (p && p.catch) {
+    p.catch(function (err) {
+      var name = err && err.name ? err.name : 'error';
+      if (job.gen !== speakGen) {
+        logDecision('ignore-stale-reject', { message_id: job.messageId, why: name });
+        return;
+      }
+      if (name === 'NotAllowedError') {
+        // Autoplay refusal before any user gesture is NOT a /tts failure.
+        // Hold the reply's audio for an explicit sound gesture (unmute,
+        // face tap); never let it trigger the speechSynthesis fallback.
+        ttsActive = false;
+        if (!isRetry) {
+          pendingTTS = job;
+          logDecision('hold-autoplay', { message_id: job.messageId });
+        }
+      } else if (name === 'AbortError') {
+        // The load was interrupted by a newer interaction. Round 2 sent
+        // this down the fallback path and Samantha read the previous
+        // reply; an abort is not a failure and must stay silent.
+        ttsActive = false;
+        logDecision('ignore-abort', { message_id: job.messageId });
+      } else {
+        ttsActive = false;
+        logDecision('fallback-synth', { message_id: job.messageId, why: 'play-' + name });
+        if (!muted) speakText(job.text);
+      }
+    });
+  }
+}
+
+ttsEl.addEventListener('ended', function () {
+  ttsActive = false;
+  ttsEl.onerror = null;
+});
+
+function flushPendingTTS() {
+  if (!pendingTTS) return;
+  var job = pendingTTS;
+  pendingTTS = null;
+  if (muted) return;
+  logDecision('flush-held', { message_id: job.messageId });
+  job.gen = ++speakGen;
+  attemptTTS(job, true);
+}
+
+function dropPendingTTS(why) {
+  if (!pendingTTS) return;
+  logDecision('drop-held', { message_id: pendingTTS.messageId, why: why });
+  pendingTTS = null;
+}
+
+function unlockAudio() {
+  // Called from a user tap: the gesture iOS requires before audio may
+  // play. If a gate-approved reply currently owns the element, leave it
+  // strictly alone -- it is already gesture-unlocked, and replacing its
+  // src here (round 2's silent-clip prime) aborts the in-flight load and
+  // fires exactly the stale error that read the previous reply aloud.
+  if (!ttsActive) {
+    try {
+      ttsEl.onerror = null;
+      ttsEl.src = SILENT_WAV;
+      var p = ttsEl.play();
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
+  }
+  if ('speechSynthesis' in window) {
+    try {
+      var u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+}
+
+/* ---- chat plumbing ---- */
+
+function onReply(ev) {
+  if (ev.text) showSub(ev.text, ev.done);
+  if (ev.done) {
+    var reason = speakSkipReason(ev);
+    if (reason) {
+      logDecision('skip-speak', {
+        reason: reason, message_id: ev.message_id || null,
+        replayed: !!ev.replayed, page_session: ev.page_session || null
+      });
+    } else {
+      logDecision('speak', { message_id: ev.message_id });
+      playTTS(ev.message_id, ev.text);
+    }
+  }
+}
+
+function ownEvent(ev) {
+  return !ev.page_session || ev.page_session === PAGE_SESSION;
+}
+
+function connectEvents() {
+  var es = new EventSource('/events?ps=' + encodeURIComponent(PAGE_SESSION));
+  es.onopen = function () { setStatus('ready'); };
+  es.onerror = function () { setStatus('reconnecting…'); };
+  es.onmessage = function (e) {
+    var ev;
+    try { ev = JSON.parse(e.data); } catch (err) { return; }
+    if (ev.type === 'hello') {
+      logDecision('hello', {
+        echo: ev.page_session || null,
+        match: ev.page_session === PAGE_SESSION,
+        build: ev.build || null
+      });
+    } else if (ev.type === 'reply') {
+      setStatus('answering…');
+      onReply(ev);
+    } else if (ev.type === 'status') {
+      if (ev.text) setStatus(ev.text);
+      else if (ev.activity) setStatus(ev.activity + '…');
+    } else if (ev.type === 'turn_done') {
+      if (ownEvent(ev)) {
+        setStatus('ready');
+        sendBtn.disabled = false;
+        msgEl.disabled = false;
+      }
+    } else if (ev.type === 'error') {
+      if (ownEvent(ev)) {
+        setStatus('error: ' + (ev.error || 'unknown'));
+        sendBtn.disabled = false;
+        msgEl.disabled = false;
+      }
+    }
+  };
+}
+
+function sendMessage() {
+  var text = msgEl.value.replace(/^\s+|\s+$/g, '');
+  if (!text) return;
+  dropPendingTTS('superseded-by-send');
+  unlockAudio();
+  sendBtn.disabled = true;
+  msgEl.disabled = true;
+  setStatus('sending…');
+  showSub('');
+  fetch('/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: text, page_session: PAGE_SESSION })
+  }).then(function (resp) {
+    if (!resp.ok) {
+      setStatus('send failed (' + resp.status + ')');
+      sendBtn.disabled = false;
+      msgEl.disabled = false;
+    } else {
+      msgEl.value = '';
+      setStatus('thinking…');
+    }
+  }).catch(function () {
+    setStatus('send failed');
+    sendBtn.disabled = false;
+    msgEl.disabled = false;
+  });
+}
+
+sendBtn.addEventListener('click', sendMessage);
+msgEl.addEventListener('keydown', function (e) {
+  if (e.keyCode === 13) { e.preventDefault(); sendMessage(); }
+});
+muteBtn.addEventListener('click', function () {
+  muted = !muted;
+  muteBtn.textContent = muted ? 'Sound: Off' : 'Sound: On';
+  if (muted) {
+    dropPendingTTS('muted');
+    try { ttsEl.pause(); } catch (e) {}
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  } else {
+    flushPendingTTS();
+  }
+});
+
+var face = document.getElementById('face');
+function resumeFace() {
+  if (!face || !face.play) return;
+  try {
+    var p = face.play();
+    if (p && p.catch) p.catch(function () {});
+  } catch (e) {}
+}
+resumeFace();
+// iOS pauses media when the page is hidden or the device locks, and a
+// home-screen page is typically frozen, not destroyed: without an
+// explicit play() on return, the idle video stays frozen after unlock.
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && document.visibilityState !== 'hidden') {
+    resumeFace();
+    setTimeout(resumeFace, 1000);
+  }
+});
+window.addEventListener('pageshow', function () {
+  resumeFace();
+  setTimeout(resumeFace, 1000);
+});
+window.addEventListener('focus', resumeFace);
+
+document.getElementById('faceWrap').addEventListener('click', function () {
+  reshowSub();
+  flushPendingTTS();
+});
+subEl.addEventListener('click', function () {
+  reshowSub();
+  flushPendingTTS();
+});
+
+/* ---- fullscreen (Safari keeps its chrome unless the page asks) ---- */
+
+(function () {
+  var root = document.documentElement;
+  if (!root.requestFullscreen && !root.webkitRequestFullscreen) {
+    // No fullscreen API at all (e.g. iPhone Safari): hide the button.
+    // The Add to Home Screen route still gives a chrome-free page.
+    fsBtn.style.display = 'none';
+    return;
+  }
+  fsBtn.addEventListener('click', function () {
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        if (document.exitFullscreen) document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } else if (root.requestFullscreen) {
+        var r = root.requestFullscreen();
+        if (r && r.catch) r.catch(function () {});
+      } else if (root.webkitRequestFullscreen) {
+        root.webkitRequestFullscreen();
+      }
+    } catch (e) {}
+  });
+})();
+
+/* ---- push to talk: ONE persistent mic stream per page load ----
+ *
+ * Rounds 1-3 called getUserMedia fresh on every talk press and stopped
+ * all tracks after every recording, so iOS asked for the microphone
+ * again every single time. Now the stream is acquired ONCE -- lazily,
+ * on the first tap anywhere on the page, so the single prompt is out
+ * of the way early -- and kept alive for the life of the page. Between
+ * recordings the tracks are only muted (enabled = false); tracks are
+ * stopped for real only when the page goes away (pagehide/unload).
+ * Whether permission survives a full reload or eviction is iOS's
+ * decision, not the page's; within one page load there is at most one
+ * prompt, and after it hold-to-talk is instant. */
+
+var recActive = false, recTapArmed = false, recDownAt = 0, recTimer = null;
+var recMR = null, recChunks = [], recMime = '';
+var recCtx = null, recSrc = null, recProc = null, recBuffers = [], recRate = 44100;
+var REC_MAX_MS = 60000;
+
+var micStream = null;   // the one persistent stream, once armed
+var micPromise = null;  // in-flight getUserMedia, shared by all callers
+var micDenied = false;  // permission refused: background taps must not
+                        // re-prompt; only an explicit talk press may
+                        // spend one more attempt
+
+function setTalkUI(listening, label) {
+  talkBtn.textContent = label;
+  if (listening) talkBtn.classList.add('listening');
+  else talkBtn.classList.remove('listening');
+}
+
+function setMicEnabled(on) {
+  if (!micStream) return;
+  var tracks = micStream.getTracks();
+  for (var i = 0; i < tracks.length; i++) {
+    try { tracks[i].enabled = on; } catch (e) {}
+  }
+}
+
+/* Resolve to the persistent stream, or to null when the mic is not
+ * available. explicit=true marks an actual talk press: after a denial
+ * it is the only caller allowed another prompt, and only one per
+ * press -- this function never retries within a call. */
+function armMic(explicit) {
+  if (micStream) return Promise.resolve(micStream);
+  if (micPromise) return micPromise;
+  if (micDenied && !explicit) return Promise.resolve(null);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return Promise.resolve(null);
+  }
+  micPromise = navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+    micPromise = null;
+    micStream = stream;
+    micDenied = false;
+    setMicEnabled(false);  // live but muted until a recording starts
+    var tracks = stream.getTracks();
+    for (var i = 0; i < tracks.length; i++) {
+      tracks[i].onended = function () {
+        // iOS revoked or replaced the device: forget the dead stream
+        // (and the WebAudio graph built on it) so the next talk press
+        // re-arms cleanly.
+        if (micStream === stream) { micStream = null; releaseWA(); }
+      };
+    }
+    disarmGestureListeners();
+    logDecision('mic-armed', {});
+    return stream;
+  }).catch(function (err) {
+    micPromise = null;
+    if (err && err.name === 'NotAllowedError') micDenied = true;
+    logDecision('mic-denied', { why: err && err.name ? err.name : 'error' });
+    return null;
+  });
+  return micPromise;
+}
+
+/* Arm on the first gesture anywhere on the page (any tap or click),
+ * not at the talk button: the one prompt happens early, and every
+ * later talk press is instant. */
+function onFirstGesture() { armMic(false); }
+function disarmGestureListeners() {
+  document.removeEventListener('pointerdown', onFirstGesture);
+  document.removeEventListener('touchstart', onFirstGesture);
+  document.removeEventListener('click', onFirstGesture);
+}
+document.addEventListener('pointerdown', onFirstGesture);
+document.addEventListener('touchstart', onFirstGesture);
+document.addEventListener('click', onFirstGesture);
+
+/* The ONLY place tracks are stopped: the page is going away. */
+function releaseMic() {
+  if (micStream) {
+    var tracks = micStream.getTracks();
+    for (var i = 0; i < tracks.length; i++) {
+      try { tracks[i].stop(); } catch (e) {}
+    }
+    micStream = null;
+  }
+  releaseWA();
+}
+window.addEventListener('pagehide', releaseMic);
+window.addEventListener('unload', releaseMic);
+
+function startRec() {
+  if (recActive) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    // Insecure origin (plain HTTP): the mic API does not exist here.
+    setStatus('voice needs the https page for mic access');
+    return;
+  }
+  dropPendingTTS('superseded-by-talk');
+  unlockAudio();
+  // Normally the stream is already armed by the first tap and this
+  // resolves at once; if not (or after a denial), this press is the
+  // one allowed prompt.
+  armMic(true).then(function (stream) {
+    if (!stream) {
+      setStatus('mic is off for this page — typing still works');
+      return;
+    }
+    if (recActive) return;
+    beginRec(stream);
+  });
+}
+
+function beginRec(stream) {
+  setMicEnabled(true);
+  recActive = true;
+  setTalkUI(true, 'Listening…');
+  setStatus('listening…');
+  recTimer = setTimeout(function () { if (recActive) stopRec(); }, REC_MAX_MS);
+  if (window.MediaRecorder) startMR(stream);
+  else startWA(stream);
+}
+
+function startMR(stream) {
+  recChunks = [];
+  recMime = '';
+  var opts = null;
+  var candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm',
+                    'audio/ogg;codecs=opus', 'audio/ogg', ''];
+  for (var i = 0; i < candidates.length; i++) {
+    if (!candidates[i] || MediaRecorder.isTypeSupported(candidates[i])) {
+      if (candidates[i]) { opts = { mimeType: candidates[i] }; recMime = candidates[i]; }
+      break;
+    }
+  }
+  try {
+    recMR = opts ? new MediaRecorder(stream, opts) : new MediaRecorder(stream);
+  } catch (e) {
+    startWA(stream);
+    return;
+  }
+  recMime = recMR.mimeType || recMime || 'audio/mp4';
+  recMR.ondataavailable = function (e) {
+    if (e.data && e.data.size) recChunks.push(e.data);
+  };
+  recMR.onstop = function () {
+    var blob = new Blob(recChunks, { type: recMime.split(';')[0] });
+    recMR = null;
+    finishRec(blob);
+  };
+  recMR.start(250);
+}
+
+function startWA(stream) {
+  // The context and stream source are built once on the persistent
+  // stream and reused for every recording; only the capture node is
+  // per-recording.
+  if (!recCtx) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    recCtx = new AC();
+    recRate = recCtx.sampleRate;
+    recSrc = recCtx.createMediaStreamSource(stream);
+  }
+  if (recCtx.state === 'suspended' && recCtx.resume) recCtx.resume();
+  recBuffers = [];
+  recProc = recCtx.createScriptProcessor(4096, 1, 1);
+  recProc.onaudioprocess = function (e) {
+    recBuffers.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  };
+  recSrc.connect(recProc);
+  recProc.connect(recCtx.destination);
+}
+
+function encodeWAV(buffers, rate) {
+  var len = 0, i, j;
+  for (i = 0; i < buffers.length; i++) len += buffers[i].length;
+  var samples = new Float32Array(len);
+  var off = 0;
+  for (i = 0; i < buffers.length; i++) {
+    samples.set(buffers[i], off);
+    off += buffers[i].length;
+  }
+  var ratio = rate / 16000;
+  var outLen = Math.floor(len / ratio);
+  var out = new Int16Array(outLen);
+  for (i = 0; i < outLen; i++) {
+    var v = samples[Math.floor(i * ratio)];
+    if (v > 1) v = 1; else if (v < -1) v = -1;
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7FFF;
+  }
+  var buf = new ArrayBuffer(44 + outLen * 2);
+  var dv = new DataView(buf);
+  function ws(o, s) {
+    for (var k = 0; k < s.length; k++) dv.setUint8(o + k, s.charCodeAt(k));
+  }
+  ws(0, 'RIFF'); dv.setUint32(4, 36 + outLen * 2, true); ws(8, 'WAVE');
+  ws(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true); dv.setUint32(24, 16000, true);
+  dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  ws(36, 'data'); dv.setUint32(40, outLen * 2, true);
+  for (j = 0; j < outLen; j++) dv.setInt16(44 + j * 2, out[j], true);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+function stopWA() {
+  var blob = encodeWAV(recBuffers, recRate);
+  // Disconnect only the capture node; context and source stay alive on
+  // the persistent stream for the next recording.
+  try { recProc.disconnect(); } catch (e) {}
+  recProc = null;
+  if (recCtx && recCtx.suspend) recCtx.suspend();
+  return blob;
+}
+
+function releaseWA() {
+  if (recProc) { try { recProc.disconnect(); } catch (e) {} recProc = null; }
+  if (recSrc) { try { recSrc.disconnect(); } catch (e) {} recSrc = null; }
+  if (recCtx) { try { recCtx.close(); } catch (e) {} recCtx = null; }
+}
+
+function stopRec() {
+  if (!recActive) return;
+  recActive = false;
+  recTapArmed = false;
+  if (recTimer) { clearTimeout(recTimer); recTimer = null; }
+  setTalkUI(false, 'Hold to talk');
+  if (recMR) {
+    try { recMR.stop(); } catch (e) { setMicEnabled(false); }
+    // finishRec runs from onstop.
+  } else if (recProc) {
+    var blob = stopWA();
+    finishRec(blob);
+  } else {
+    setMicEnabled(false);
+  }
+}
+
+function finishRec(blob) {
+  // The stream stays armed for the next press; just mute it. Stopping
+  // the tracks here is what made iOS prompt again on the next press.
+  setMicEnabled(false);
+  if (!blob || !blob.size) { setStatus('nothing recorded'); return; }
+  sendVoice(blob);
+}
+
+function sendVoice(blob) {
+  setStatus('sending voice…');
+  fetch('/voice', {
+    method: 'POST',
+    headers: {
+      'Content-Type': blob.type || 'application/octet-stream',
+      'X-Page-Session': PAGE_SESSION
+    },
+    body: blob
+  }).then(function (resp) {
+    if (!resp.ok) setStatus('voice failed (' + resp.status + ')');
+    else setStatus('thinking…');
+  }).catch(function () { setStatus('voice failed'); });
+}
+
+talkBtn.addEventListener('pointerdown', function (e) {
+  e.preventDefault();
+  if (recActive) { stopRec(); return; }
+  recDownAt = Date.now();
+  recTapArmed = false;
+  startRec();
+});
+talkBtn.addEventListener('pointerup', function () {
+  if (!recActive) return;
+  if (Date.now() - recDownAt > 400) stopRec();
+  else { recTapArmed = true; setTalkUI(true, 'Tap to stop'); }
+});
+talkBtn.addEventListener('pointerleave', function () {
+  if (recActive && !recTapArmed) stopRec();
+});
+talkBtn.addEventListener('pointercancel', function () {
+  if (recActive && !recTapArmed) stopRec();
+});
+talkBtn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+connectEvents();
+</script>
+</body>
+</html>

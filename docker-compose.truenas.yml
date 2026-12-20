@@ -1,0 +1,35 @@
+# Example deployment as a TrueNAS custom app ("Install via YAML").
+# The gadget host does not need Bluetooth in steady state, so the
+# companion can live on a NAS: pair once on a machine with Bluetooth,
+# then copy the SDK state directory into the data directory below.
+#
+# Expected layout inside the mounted directory:
+#   app/    server.py, index.html, chat_id.txt, briefing.txt,
+#           ca.crt, tls/server.crt + tls/server.key, assets/
+#   state/  the Muse Gadget SDK state (pairing and identity files)
+#   venv/   created on first start
+# Adjust the host path to your own storage before using this.
+services:
+  companion:
+    container_name: companion
+    image: python:3.11-slim-bookworm
+    restart: unless-stopped
+    working_dir: /data/app
+    environment:
+      MUSEGADGET_STATE_DIR: /data/state
+      COMPANION_PORT: "8791"
+      COMPANION_HTTPS_PORT: "8792"
+    volumes:
+      - /path/to/companion-data:/data
+    ports:
+      - "8791:8791"
+      - "8792:8792"
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /data/app /data/state
+        if ! command -v ffmpeg >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends ffmpeg git ca-certificates; fi
+        if [ ! -x /data/venv/bin/python ]; then python3 -m venv /data/venv && /data/venv/bin/pip install --no-cache-dir "git+https://github.com/meta/muse-gadget-sdk#subdirectory=linux"; fi
+        exec /data/venv/bin/python /data/app/server.py
