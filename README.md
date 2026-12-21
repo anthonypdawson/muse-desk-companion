@@ -45,7 +45,10 @@ Three pieces:
 3. **The face page** (`index.html`). One self-contained page. Full
    screen video face, a subtitle line that fades after a few seconds,
    a text box, a mute button, a fullscreen button, and a hold-to-talk
-   button. It is built to live on a tablet home screen.
+   button. It is built to live on a tablet home screen. The tablet is
+   not special, though: the face is only a web page, so a phone, a
+   spare laptop, or anything else with a modern browser can stand in,
+   and the thinking all happens on the server.
 
 Two design points are worth stealing even if you change everything
 else:
