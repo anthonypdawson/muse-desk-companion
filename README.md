@@ -110,7 +110,9 @@ continue in the main chat.
    into `chat_id.txt` (one line, nothing else). See
    `chat_id.txt.example`.
 3. Supply your face: an `assets/idle.mp4` loop and an
-   `assets/poster.webp` still. See `assets/README.md`.
+   `assets/poster.webp` still. See `assets/README.md` for the spec,
+   and for a recipe for generating both with Muse if you do not
+   have a character yet.
 4. Create a local CA, sign a server certificate for the host's LAN
    addresses, and place `server.crt` and `server.key` in `tls/`. Place
    the CA cert at `ca.crt` if you want the server to offer it for
