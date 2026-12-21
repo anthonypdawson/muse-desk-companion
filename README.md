@@ -12,6 +12,17 @@ This is a reference implementation. It is the arrangement that matters:
 a gadget host, a dedicated chat, a character sheet, and a face page.
 Bring your own character.
 
+![The companion face page, with the example character standing in](screenshot.png)
+
+*The face page as it runs on the tablet, with Pip, the placeholder
+character from `briefing.example.txt`, standing in. Yours will look
+like whoever you bring.*
+
+See it move: [demo.mp4](demo.mp4) is a 23 second recording of the
+page answering a typed hello out loud, and
+[desk-companion.divinedevops.com](https://desk-companion.divinedevops.com)
+shows the same clip on a small web page.
+
 ## How it works
 
 Three pieces:
