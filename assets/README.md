@@ -20,6 +20,12 @@ Until you add them, the page still works; it just has no face.
 
 ## Framing: the page crops, so compose for the crop
 
+Decide first how your device will sit. If it stands in portrait,
+the page shows nearly the whole portrait frame, so compose the
+portrait the way you want it seen. If it lies in landscape, the page
+crops the portrait video down to the band described below, so
+compose for that crop instead.
+
 The video fills the screen with `object-fit: cover` and
 `object-position: 50% 30%`. On a landscape tablet that shows only
 about half the height of a portrait frame, a band running from
